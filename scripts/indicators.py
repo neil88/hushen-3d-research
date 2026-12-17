@@ -141,3 +141,43 @@ def last_valid(seq):
         if v is not None:
             return v
     return None
+
+
+def fractal_pivots(bars, k=4):
+    """分形枢轴：左右各 k 根内的最高/最低点，同类型相邻只保留更极端者。返回按时间排序列表。"""
+    pts = []
+    n = len(bars)
+    for i in range(k, n - k):
+        hi, lo = bars[i]["high"], bars[i]["low"]
+        is_h = True
+        is_l = True
+        for j in range(i - k, i + k + 1):
+            if j == i:
+                continue
+            if bars[j]["high"] > hi or (bars[j]["high"] == hi and j < i):
+                is_h = False
+            if bars[j]["low"] < lo or (bars[j]["low"] == lo and j < i):
+                is_l = False
+            if not is_h and not is_l:
+                break
+        if is_h:
+            pts.append({"i": i, "date": bars[i]["date"], "price": hi, "kind": "H"})
+        elif is_l:
+            pts.append({"i": i, "date": bars[i]["date"], "price": lo, "kind": "L"})
+    # 交替化：相邻同类取更极端
+    out = []
+    for p in pts:
+        if out and out[-1]["kind"] == p["kind"]:
+            better = (p["price"] > out[-1]["price"]) if p["kind"] == "H" else (p["price"] < out[-1]["price"])
+            if better:
+                out[-1] = p
+        else:
+            out.append(p)
+    return out
+
+
+def sma_slope(ma, n_back=10):
+    """均线斜率（百分比）：最新值相对 n_back 根前的变化，数据不足返回 None。"""
+    if not ma or len(ma) <= n_back or ma[-1] is None or ma[-1 - n_back] in (None, 0):
+        return None
+    return (ma[-1] / ma[-1 - n_back] - 1.0) * 100.0

@@ -324,14 +324,36 @@ def analyze(bars, level="day"):
                 signals.append({"type": "third_buy_candidate", "side": "buy", "strength": 45,
                                 "date": ls["end_date"], "price": ls["end_price"],
                                 "invalidation": c["zg"],
-                                "desc": "价格离开中枢[%.2f,%.2f]后回抽低点%.2f未回到中枢，构成三买候选" % (c["zd"], c["zg"], ls["low"])})
+                                "desc": "价格离开中枢[%.2f,%.2f]后回抽低点%.2f未回到中枢，构成三买候选" % (c["zd"], c["zg"], ls["end_price"])})
         # 三卖
         if last_close < c["zd"] and ls and prev and ls["dir"] == "up" and prev["dir"] == "down":
             if ls["high"] < c["zd"] and prev["low"] < c["zd"]:
                 signals.append({"type": "third_sell_candidate", "side": "sell", "strength": -45,
                                 "date": ls["end_date"], "price": ls["end_price"],
                                 "invalidation": c["zd"],
-                                "desc": "价格跌破中枢[%.2f,%.2f]后反抽高点%.2f未回到中枢，构成三卖候选" % (c["zd"], c["zg"], ls["high"])})
+                                "desc": "价格跌破中枢[%.2f,%.2f]后反抽高点%.2f未回到中枢，构成三卖候选" % (c["zd"], c["zg"], ls["end_price"])})
+        # 三买延续：回抽笔守住 zg 后已重新向上（最新笔为向上、回抽为上一笔、再前一笔为离开笔），
+        # 只要价格未跌回回抽低点/中枢，三买候选不因出现新笔而消失。
+        p2 = strokes[-3] if len(strokes) >= 3 else None
+        if not any(s["type"] == "third_buy_candidate" for s in signals) and last_close > c["zg"] \
+                and ls and prev and p2 and ls["dir"] == "up" and prev["dir"] == "down" and p2["dir"] == "up" \
+                and prev["end_date"] >= c["end_date"] and p2["high"] > c["zg"] and prev["low"] > c["zg"] \
+                and ls["high"] > prev["high"] and last_close > prev["low"]:
+            signals.append({"type": "third_buy_candidate", "side": "buy", "strength": 45,
+                            "date": prev["end_date"], "price": prev["end_price"],
+                            "invalidation": c["zg"],
+                            "desc": "价格离开中枢[%.2f,%.2f]后回抽低点%.2f未回到中枢并重新向上，三买候选延续" % (
+                                c["zd"], c["zg"], prev["end_price"])})
+        # 三卖延续（镜像）
+        if not any(s["type"] == "third_sell_candidate" for s in signals) and last_close < c["zd"] \
+                and ls and prev and p2 and ls["dir"] == "down" and prev["dir"] == "up" and p2["dir"] == "down" \
+                and prev["end_date"] >= c["end_date"] and p2["low"] < c["zd"] and prev["high"] < c["zd"] \
+                and ls["low"] < prev["low"] and last_close < prev["high"]:
+            signals.append({"type": "third_sell_candidate", "side": "sell", "strength": -45,
+                            "date": prev["end_date"], "price": prev["end_price"],
+                            "invalidation": c["zd"],
+                            "desc": "价格跌破中枢[%.2f,%.2f]后反抽高点%.2f未回到中枢并重新向下，三卖候选延续" % (
+                                c["zd"], c["zg"], prev["end_price"])})
         if not any(s["type"].startswith("third") for s in signals) and last_close > c["zg"]:
             signals.append({"type": "breakout_watch", "side": "buy", "strength": 12,
                             "date": last_date, "price": last_close, "invalidation": c["zg"],
@@ -457,7 +479,8 @@ def analyze(bars, level="day"):
         "invalidation": invalidation,
         "next_observation": _next_obs(primary, last_center, last_close, divergence),
         "notes": notes,
-        "chart": _chart_payload(bars, strokes, centers, signals, divergence),
+        "chart": _chart_payload(bars, strokes, centers, signals, divergence,
+                                 tail_n=_chart_tail_n(level, bars, centers)),
     }
 
 
@@ -483,8 +506,22 @@ def _next_obs(primary, center, close, divergence):
     return "结构未完成，等待出现中枢或背驰信号"
 
 
-def _chart_payload(bars, strokes, centers, signals, divergence):
-    tail = bars[-120:]
+def _chart_tail_n(level, bars, centers):
+    """日/周线固定 120 根；分钟级至少 240 根，并向前扩展到包含最近中枢的起点。"""
+    if level in ("day", "week"):
+        return 120
+    n = 240
+    if centers:
+        c0 = centers[-1]["start_date"]
+        for i, b in enumerate(bars):
+            if b["date"] >= c0:
+                n = max(n, len(bars) - i + 4)
+                break
+    return min(len(bars), n)
+
+
+def _chart_payload(bars, strokes, centers, signals, divergence, tail_n=120):
+    tail = bars[-tail_n:]
     start_d = tail[0]["date"]
 
     def rng(x):
@@ -494,9 +531,9 @@ def _chart_payload(bars, strokes, centers, signals, divergence):
         "bars": [rng(b) for b in tail],
         "strokes": [{"start_date": s["start_date"], "end_date": s["end_date"],
                      "start_price": s["start_price"], "end_price": s["end_price"], "dir": s["dir"]}
-                    for s in strokes if s["end_date"] >= start_d],
+                    for s in strokes if s["start_date"] >= start_d and s["end_date"] >= start_d],
         "centers": [{"start_date": c["start_date"], "end_date": c["end_date"], "zg": c["zg"], "zd": c["zd"],
-                     "gg": c["gg"], "dd": c["dd"]} for c in centers if c["end_date"] >= start_d],
+                     "gg": c["gg"], "dd": c["dd"]} for c in centers if c["start_date"] >= start_d and c["end_date"] >= start_d],
         "markers": [{"date": s["date"], "price": s["price"], "type": s["type"], "side": s["side"]}
                     for s in signals if s["date"] >= start_d and not s["type"].endswith("_watch")],
         "divergence": None if not divergence else {

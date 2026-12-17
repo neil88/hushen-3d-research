@@ -113,3 +113,41 @@ def detect(code: str, name: str, bars: list, bench_bars: list | None = None, quo
     max_level = max((f["level"] for f in flags), key=lambda x: order.get(x, 0), default=None)
     return {"flags": flags, "max_level": max_level, "limit_pct": limit_pct(code, name),
             "cost_round_trip_pct": COST_ROUND_TRIP_PCT}
+
+
+def plan(bars, engines, price=None):
+    """研究性风险/赔率/仓位算例（不构成投资建议、不构成买卖指令）。
+
+    数据：ATR14 波动率、最近支撑/压力空间、结构失效位（缠论/威科夫/道氏/支撑压力/筹码中低于现价且最近者）、
+    赔率 = 到压力空间 / 到失效位空间；单笔风险 1% 对应仓位 = 1% / 失效位距离（研究算例，上限 50%，不含杠杆）。
+    """
+    try:
+        import indicators as ind
+        if not bars or len(bars) < 20:
+            return None
+        price = price or bars[-1]["close"]
+        atr14 = ind.atr(bars, 14)[-1]
+        atr_pct = round(atr14 / price * 100.0, 2) if (atr14 and price) else None
+        sr = (engines or {}).get("sr") or {}
+        sup = (sr.get("nearest_support") or {}).get("price")
+        res = (sr.get("nearest_resistance") or {}).get("price")
+        up_room = round((res - price) / price * 100.0, 2) if res else None
+        down_room = round((price - sup) / price * 100.0, 2) if sup else None
+        cands = []
+        for e in ("chan", "wyckoff", "dow", "sr", "chips"):
+            x = (engines or {}).get(e) or {}
+            inv = x.get("invalidation") or {}
+            p = inv.get("price")
+            if p is not None and 0 < p < price:
+                cands.append({"engine": e, "price": p, "dist_pct": round((price - p) / price * 100.0, 2),
+                              "basis": inv.get("basis", "")})
+        cands.sort(key=lambda c: c["dist_pct"])
+        stop = cands[0] if cands else None
+        rr = round(up_room / stop["dist_pct"], 2) if (up_room and stop and stop["dist_pct"] > 0) else None
+        pos = round(min(50.0, 1.0 / (stop["dist_pct"] / 100.0)), 1) if (stop and stop["dist_pct"] > 0) else None
+        return {"price": price, "atr14": round(atr14, 2) if atr14 else None, "atr_pct": atr_pct,
+                "support": sup, "resistance": res, "up_room_pct": up_room, "down_room_pct": down_room,
+                "stop": stop, "rr": rr, "risk1_pos_pct": pos,
+                "note": "研究性算例：单笔风险1%对应仓位=1%/失效位距离，上限50%；不构成仓位或买卖指令"}
+    except Exception:  # noqa: BLE001
+        return None

@@ -26,6 +26,7 @@ import context  # noqa: E402
 import journal  # noqa: E402
 import report_html  # noqa: E402
 import report_md  # noqa: E402
+import weights  # noqa: E402
 
 
 def _safe(s: str) -> str:
@@ -62,7 +63,7 @@ def run(target: str, out_dir=None, write_html: bool = True, verbose: bool = True
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="沪深三维四级研究（缠论 × 威科夫 × 资金流；研究用途，不构成投资建议）")
+    ap = argparse.ArgumentParser(description="沪深三维九引擎四级研究（结构×量价位置×资金行为，九引擎加权；研究用途，不构成投资建议）")
     ap.add_argument("target", help="代码或名称：600519 / 沪深300 / 贵州茅台 / 00700 / 430047")
     ap.add_argument("--out", default=None, help="输出目录（默认：技能目录下 out/）")
     ap.add_argument("--md-only", action="store_true", help="只输出 Markdown 报告")
@@ -80,20 +81,41 @@ def main(argv=None):
     if comp.get("score") is not None:
         print("加权综合分：%+.1f（%s）｜评级 %s" % (comp["score"], {"bullish": "偏多", "bearish": "偏空", "neutral": "中性"}.get(comp.get("bias"), comp.get("bias")), con.get("grade", "-")))
         ws = comp.get("weights", {})
-        print("动态权重：缠论 %.0f%%（%+d）｜威科夫 %.0f%%（%+d）｜资金流 %.0f%%（%+d）" % (
-            ws.get("chan", {}).get("pct", 0), ws.get("chan", {}).get("score") or 0,
-            ws.get("wyckoff", {}).get("pct", 0), ws.get("wyckoff", {}).get("score") or 0,
-            ws.get("fundflow", {}).get("pct", 0), ws.get("fundflow", {}).get("score") or 0))
+        dims = comp.get("dimensions") or {}
+        dparts = []
+        for d in weights.DIM_KEYS:
+            v = dims.get(d)
+            if v:
+                dparts.append("%s %+.1f×%.0f%%" % (weights.DIM_NAMES.get(d, d), v.get("score", 0), v.get("pct", 0)))
+        if dparts:
+            print("维度权重：" + " ｜ ".join(dparts))
+        eparts = []
+        for e in weights.ENGINES:
+            w = ws.get(e)
+            if w:
+                eparts.append("%s %.0f%%（%+d）" % (weights.ENGINE_NAMES.get(e, e), w.get("pct", 0), w.get("score") or 0))
+        if eparts:
+            print("九引擎权重：" + " ｜ ".join(eparts))
     print("结论等级：%s ｜ 立场：%s" % (con["label"], con["stance"]))
-    print("三理论共振：%s ｜ %s" % (res["resonance"]["verdict"], res["resonance"]["detail"]))
+    print("三维共振：%s ｜ %s" % (res["resonance"]["verdict"], res["resonance"]["detail"]))
+    if con.get("multi_tf"):
+        print("多周期：%s" % con["multi_tf"])
+    if con.get("verification"):
+        ver = con["verification"]
+        print("验证层一致性：%s" % (ver.get("detail") if isinstance(ver, dict) else ver))
     vds = (res.get("verdicts") or {}).get("index" if ctx.get("is_index") else "target") or {}
-    for t in ("chan", "wyckoff", "fundflow"):
-        v = vds.get(t)
+    for e in weights.ENGINES:
+        v = vds.get(e)
         if v and v.get("available"):
             print("分项结论｜%s" % v["headline"])
+    sent = ctx.get("sentiment") or {}
+    if sent.get("available"):
+        print("情绪周期（背景）：%s ｜ 涨停 %s / 跌停 %s / 炸板率 %s%% / 最高 %s 板" % (
+            sent.get("stage", "-"), sent.get("zt", "-"), sent.get("dt", "-"),
+            sent.get("zb_rate", "-"), sent.get("max_lianban", "-")))
     print("30分钟触发：%s" % res["trigger"]["detail"])
     for g in res["gates"]:
-        print("门控[%s] %s：%s" % (g["gate"], g["status"], g["detail"]))
+        print("背景参考[%s] %s：%s" % (g["gate"], g["status"], g["detail"]))
     if con.get("invalidation"):
         print("失效位：" + "；".join(con["invalidation"]))
     print("报告：\n  Markdown: %s" % out["md"])

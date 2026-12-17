@@ -5,9 +5,16 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 import chan
+import chips
 import datasource as ds
+import dow
+import events
 import fundflow
+import hotmoney
 import risk
+import sentiment
+import sr
+import wave
 import weights
 import wyckoff
 
@@ -44,8 +51,8 @@ def _load_bars(code):
     return out
 
 
-def _eval_layer(code, name, bars, market):
-    """对单个标的/指数跑三引擎。bars: {'day','week','30m'}"""
+def _eval_layer(code, name, bars, market, quote=None, allow_chips=True, allow_hotmoney=True):
+    """对单个标的/指数跑九引擎。bars: {'day','week','30m'}"""
     layer = {"code": code, "name": name, "status": "ok", "engines": {}, "degraded": []}
     day = bars.get("day")
     if not day or len(day) < 60:
@@ -59,8 +66,29 @@ def _eval_layer(code, name, bars, market):
         layer["engines"]["chan_30m"] = chan.analyze(bars["30m"], "30m")
     else:
         layer["degraded"].append("无30分钟数据（%s），触发级别降级为仅日线" % bars.get("30m_err", "缺失"))
+    layer["engines"]["dow"] = dow.analyze(day, "day", week_bars=bars.get("week"))
+    layer["engines"]["wave"] = wave.analyze(day, "day")
     layer["engines"]["wyckoff"] = wyckoff.analyze(day, "day")
+    layer["engines"]["sr"] = sr.analyze(day, "day")
+    if allow_chips:
+        tv = ds.get_turnover(code, day, quote)
+        if tv:
+            layer["engines"]["chips"] = chips.analyze(day, tv["turnover"], tv["source"], "day")
+        else:
+            layer["engines"]["chips"] = None
+            layer["degraded"].append("换手率不可得，筹码分布引擎缺失")
     layer["engines"]["fundflow"] = fundflow.analyze(day, code, market, "day")
+    if allow_hotmoney:
+        try:
+            recs = ds.get_lhb(code)
+            try:
+                seats = ds.get_lhb_seats(code)
+            except ds.DataError:
+                seats = []
+            layer["engines"]["hotmoney"] = hotmoney.analyze(code, recs, day, seats, "day")
+        except ds.DataError as e:
+            layer["engines"]["hotmoney"] = None
+            layer["degraded"].append("龙虎榜数据不可得（%s），游资引擎缺失" % str(e)[:40])
     layer["last_date"] = day[-1]["date"]
     layer["last_close"] = day[-1]["close"]
     return layer
@@ -150,7 +178,8 @@ def build_context(text: str, verbose: bool = True) -> dict:
     # ---------- ① 指数层
     log("分析指数层 %s %s" % (bench_code, bench_name))
     idx_bars = _load_bars(bench_code)
-    idx_layer = _eval_layer(bench_code, bench_name, idx_bars, bench_code[:2])
+    idx_layer = _eval_layer(bench_code, bench_name, idx_bars, bench_code[:2],
+                            allow_chips=False, allow_hotmoney=False)
     idx_layer["role"] = "benchmark"
     ctx["layers"]["index"] = idx_layer
     ctx["regime"] = weights.regime_from_bars(idx_bars.get("day"))
@@ -163,6 +192,11 @@ def build_context(text: str, verbose: bool = True) -> dict:
         ctx["kline_meta"] = {bench_code: _KLINE_META.get(bench_code, {})}
         ctx["risk"] = {"flags": [], "max_level": None, "limit_pct": 0.0,
                        "cost_round_trip_pct": risk.COST_ROUND_TRIP_PCT}
+        try:
+            ctx["sentiment"] = sentiment.analyze()
+        except Exception as e:  # noqa: BLE001
+            ctx["sentiment"] = {"available": False, "reason": str(e)[:80]}
+        ctx["events"] = {"available": False, "reason": "指数无解禁数据", "upcoming": [], "next": None}
         return ctx
 
     # ---------- ② 行业层 + ③ 龙头层
@@ -217,7 +251,10 @@ def build_context(text: str, verbose: bool = True) -> dict:
                          "name": ind_info["name"] + "（成分代理）", "status": "ok", "engines": {}, "degraded": []}
             if proxy_bars:
                 ind_layer["engines"]["chan"] = chan.analyze(proxy_bars, "day")
+                ind_layer["engines"]["dow"] = dow.analyze(proxy_bars, "day")
+                ind_layer["engines"]["wave"] = wave.analyze(proxy_bars, "day")
                 ind_layer["engines"]["wyckoff"] = wyckoff.analyze(proxy_bars, "day")
+                ind_layer["engines"]["sr"] = sr.analyze(proxy_bars, "day")
                 pcloses = [b["close"] for b in proxy_bars]
                 industry_meta["rs_20"] = _ret(pcloses, 20)
                 industry_meta["rs_60"] = _ret(pcloses, 60)
@@ -270,7 +307,7 @@ def build_context(text: str, verbose: bool = True) -> dict:
     else:
         tgt_bars = _load_bars(code)
     if tgt_bars is not None:
-        tgt_layer = _eval_layer(code, name, tgt_bars, market)
+        tgt_layer = _eval_layer(code, name, tgt_bars, market, quote=quote)
     else:
         tgt_layer = ctx["layers"]["leader"]
         tgt_layer = {**tgt_layer, "role": "target"}
@@ -286,6 +323,16 @@ def build_context(text: str, verbose: bool = True) -> dict:
                             "rs_60": None if _ret(tcloses, 60) is None or _ret(bcloses, 60) is None else _ret(tcloses, 60) - _ret(bcloses, 60)}
         ctx["last_date"] = day[-1]["date"]
     ctx["risk"] = risk.detect(code, name, day or [], idx_bars.get("day") or [], quote)
+    ctx["risk_plan"] = risk.plan(day or [], tgt_layer.get("engines") or {},
+                                 (day[-1]["close"] if day else None))
+    try:
+        ctx["sentiment"] = sentiment.analyze(target_code=code)
+    except Exception as e:  # noqa: BLE001
+        ctx["sentiment"] = {"available": False, "reason": str(e)[:80]}
+    if market in ("sh", "sz", "bj"):
+        ctx["events"] = events.lockup_events(code, quote, as_of=ctx.get("last_date"))
+    else:
+        ctx["events"] = {"available": False, "reason": "该市场无解禁数据", "upcoming": [], "next": None}
     ctx["as_of"] = "数据截至 %s（前复权；抓取时间 %s）" % (ctx.get("last_date", "-"), ds.latest_quote_or_none())
     used = [bench_code, code]
     if "leader" in ctx["layers"]:

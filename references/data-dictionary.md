@@ -30,12 +30,20 @@
 | 行业成分 | `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData` | `page=1&num=100&sort=amount&asc=0&node={key}&symbol=&_s_r_a=page` | `symbol,code,name,trade,changepercent→pct,amount(元),mktcap(万元),nmc(万元),turnoverratio` | 行业 top 集合 1 天 | 并发 6 线程抓 49 个行业首页（约 2–4s）；目标不在首页时再扫后续页并缓存 `industry_extra_map`；`pct` 用于行业宽度统计（上涨/下跌家数、中位数涨跌、前 5 成交额占比） |
 | F10 行业兜底 | `https://vip.stock.finance.sina.com.cn/corp/go.php/vCI_CorpOtherInfo/stockid/{code6}/menu_num/2.phtml` → `…/corp/view/vCI_CorpInfoLink.php?page=1&stockid={code6}&Type={板块号}` | GBK HTML | 正则解析「所属行业板块」名称与「同行业个股」代码/简称 | 7 天/股 | 应对 49 行业未收录（如 300750 宁德时代→储能设备、688981→集成电路）；同行业个股可能含噪声，报告注明 |
 | 个股资金流 | `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs` | `page=1&num=30&sort=opendate&asc=0&daima={code}` | 见 `fundflow.md` 字段表 | 3600s | 港股不可用；北交所 920 新代码可用 |
+| 东财日线+换手率（v1.5） | `https://push2his.eastmoney.com/api/qt/stock/kline/get` | `secid`（sh→`1.`、sz/bj→`0.`、hk→`116.`）、`kline? klt=101&fqt=1&lmt=N` | `data.klines` 逗号分隔，`[10]=换手率%`；用于筹码引擎的换手率来源 | 6 小时（`emk_{code}_{count}`） | 覆盖不足 90% 时退回流通股本估算（quality 0.75） |
+| 东财龙虎榜记录（v1.5） | `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DAILYBILLBOARD_DETAILSNEW` | `filter=(SECURITY_CODE="xxxxxx")`、`pageSize=100`、按 `TRADE_DATE` 倒序 | `TRADE_DATE / BILLBOARD_BUY_AMT / BILLBOARD_SELL_AMT / BILLBOARD_NET_AMT / BILLBOARD_DEAL_AMT（榜单买卖额）/ ACCUM_AMOUNT（当日总成交额）/ EXPLAIN / D1/D5_CLOSE_ADJCHRATE` | 6 小时（`lhb_v3_{code}`） | 港股不适用；`net_ratio` 优先用 `ACCUM_AMOUNT` 为分母（与通达信总成交额抽检一致） |
+| 东财龙虎榜买方席位（v1.5） | 同上 `reportName=RPT_BILLBOARD_DAILYDETAILSBUY` | `filter=(SECURITY_CODE="xxxxxx")`、`pageSize=60` | `TRADE_DATE / OPERATEDEPT_NAME / BUY / SELL / RISE_PROBABILITY_3DAY` | 6 小时（`lhbseat_v2_{code}`） | 机构/北向/知名游资为席位名称关键词归类 |
+| 东财涨停/炸板/跌停池（v1.5） | `https://push2ex.eastmoney.com/getTopic{ZT,ZB,DT}Pool` | `pagesize=500`、`date=YYYYMMDD` | 池内 `c(代码)/n(名称)/zdp(涨跌幅)/amount(成交额元)/lbc(连板)/zbc(炸板次数)/fund(封单元)/hybk(行业)` 等 | 300 秒（`sent_v1_latest`） | **接口 date 参数回显不稳定，只按最新交易日快照使用，不可历史回溯** |
+| 东财限售解禁（v1.5） | `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_LIFT_STOCK` | `filter=(SECURITY_CODE="xxxxxx")`、按 `FREE_DATE` 升序 | `FREE_DATE（解禁日）/ ADD_LISTING_SHARES（解禁股数，万股）/ LIFT_MARKET_CAP（解禁市值）/ FREE_SHARES_TYPE` | 24 小时（`lift_v1_{code}`） | 未来 90 天窗口；占流通股比按当前流通股本估算 |
 
 ### 已确认不可用/不采用
 
 | 来源 | 现象 | 处理 |
 |---|---|---|
-| 东方财富 `push2.eastmoney.com` / `push2his.eastmoney.com`（K 线、资金流、板块列表） | 首次调用偶发成功，之后连续空响应（本机限频） | **不作为依赖**，仅在数据字典留档 |
+| 东方财富 `push2.eastmoney.com` / `push2his.eastmoney.com` 的通用行情/资金流/板块列表接口 | 首次调用偶发成功，之后连续空响应（本机限频） | 不作依赖；v1.5 仅使用抽检稳定的 `push2his` kline（换手率）、`push2ex` 涨停池、`datacenter-web` 龙虎榜/解禁 |
+| 东财筹码分布接口 `push2his … cyq` | 404 | 不采用，筹码分布改为本地换手衰减模型代理（`chips_proxy`） |
+| 东财资金流 `fflow` 接口 | 返回码 rc=100 | 不采用，资金流仍走新浪逐股分档推断 |
+| 新浪涨停池 / 腾讯涨跌停排行 | 空响应 / 参数错误 | 不采用，情绪快照只用东财 `push2ex` 三池 |
 | 腾讯 `web.ifzq.gtimg.cn/appstock/app/fundflow/get` | 返回控制器错误 | 不采用 |
 | 腾讯 `qt.gtimg.cn/q=ff_xxx` | 返回空 | 不采用 |
 | 新浪行业指数 K 线（`symbol=new_xxx`） | 返回 `null` | 改用成分等权合成代理指数 |
@@ -59,6 +67,10 @@
 | `industry_extra_map` | 非首页个股的行业归属补充 | 7 天 |
 | `f10_ind_{code6}` | F10 行业名称 + 同行业个股 | 7 天 |
 | `ff_{code}_{days}` | 个股资金流 30 天 | 1 小时 |
+| `emk_{code}_{count}` | 东财日线+换手率 | 6 小时 |
+| `lhb_v3_{code}` / `lhbseat_v2_{code}` | 东财龙虎榜记录 / 买方席位 | 6 小时 |
+| `sent_v1_latest` | 涨停/炸板/跌停池最新快照 | 300 秒 |
+| `lift_v1_{code}` | 东财限售解禁记录 | 24 小时 |
 
 删除 `.cache/` 即可强制刷新（或在代码中传入不同 count 缩短缓存复用）。
 
@@ -70,4 +82,9 @@
 - 腾讯/新浪为非官方公开接口，存在字段变动、限频、临时不可用风险；接口失败会走降级（`volume_price_proxy` / skipped）并在报告「数据与口径」中记录 `degraded`。
 - 北交所日线来自新浪（不复权、收盘后更新可能滞后 1 天），做前复权历史分析时需注意除权缺口。
 - 行业宽度基于新浪首页成分（约前 100 只，按成交额排序），不代表全行业；`top5_amount_share` 为首页前 5 成交额占比，未覆盖小市值长尾。合成代理指数与选龙头前剔除 ST/退市/无成交（停牌）成分，剔除数量写入 `filtered_st_suspended` 并在报告标注。
-- 风险标记（`risk.detect`）仅基于日线量价与名称规则（ST/次新/停牌/涨跌停/跳空/放量），不含公告、减持、解禁、监管问询等信息面事件。
+- 风险标记（`risk.detect`）仅基于日线量价与名称规则（ST/次新/停牌/涨跌停/跳空/放量），不含公告、减持、解禁、监管问询等信息面事件；解禁日历单独由 `events.py` 作提示，不参与 `risk.detect` 等级。
+- 情绪周期（`sentiment.py`）为东财三池**最新交易日快照**（`intraday` 标记区分盘中/收盘），接口不支持可靠历史回溯，因此不进入历史校准与综合分。
+- 筹码分布（`chips.py`）为换手衰减概率模型，不是交易所持仓账户数据；东财换手率历史不可得时按流通股本估算（quality 0.75）并标注来源。
+- 游资龙虎榜（`hotmoney.py`）只覆盖异动上榜标的（多数交易日无记录按中性 0 分、置信 38）；席位名称归类（机构/北向/知名游资/拉萨/营业部）为关键词经验规则，不代表真实操盘主体；港股无龙虎榜。
+- 波浪（`wave.py`）与道氏（`dow.py`）为可复现的规则代理（ZigZag/分形枢轴），不宣称等同经典理论原文计数；平滑趋势无分形枢轴时道氏失效位以 MA60/60 日区间高低点兜底。
+- 组合层相关性（`portfolio.py`）基于 60 日共同交易日收盘收益率，不含仓位、行业权重与流动性冲击。

@@ -703,6 +703,225 @@ def get_fundflow(code: str, days: int = 30):
     return out
 
 
+# ---------------------------------------------------------------- 东财扩展数据（换手/龙虎榜/情绪/解禁）
+def _em_secid(code: str) -> str:
+    mkt, num = code[:2], code[2:]
+    if mkt == "sh":
+        return "1." + num
+    if mkt in ("sz", "bj"):
+        return "0." + num
+    if mkt == "hk":
+        return "116." + num
+    raise DataError("东财接口不支持的市场: " + code)
+
+
+def _em_json(url: str, referer: str = "https://quote.eastmoney.com/"):
+    """东财 JSON：复用 _get_text（带重试），失败抛 DataError。"""
+    txt = _get_text(url, encoding="utf-8", referer=referer, timeout=10, retries=2)
+    try:
+        return json.loads(txt)
+    except Exception as e:  # noqa: BLE001
+        raise DataError("东财响应非 JSON: %s" % str(e)[:60])
+
+
+def get_em_kline(code: str, count: int = 420):
+    """东财日线（前复权）+ 换手率（f61）。仅用于换手率等补充字段，主 K 线仍走 get_kline。"""
+    key = "emk_%s_%d" % (code, count)
+    c = cache_get(key, 6 * 3600)
+    if c is not None:
+        return c
+    secid = _em_secid(code)
+    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=%s"
+           "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+           "&klt=101&fqt=1&lmt=%d&end=20500101" % (secid, count))
+    d = _em_json(url)
+    kl = ((d.get("data") or {}).get("klines")) or []
+    bars = []
+    for line in kl:
+        s = line.split(",")
+        if len(s) < 11:
+            continue
+        try:
+            bars.append({"date": s[0], "open": float(s[1]), "close": float(s[2]), "high": float(s[3]),
+                         "low": float(s[4]), "volume": float(s[5]), "amount": float(s[6]),
+                         "turnover": float(s[10]) if s[10] not in ("", "-") else None})
+        except Exception:  # noqa: BLE001
+            continue
+    if not bars:
+        raise DataError("东财K线为空: " + code)
+    out = {"bars": bars, "source": "eastmoney_kline"}
+    cache_put(key, out)
+    return out
+
+
+def get_turnover(code: str, bars, quote=None):
+    """返回与 bars 对齐的换手率（%）。优先东财历史换手，失败按流通股本估算（quality=0.75）。"""
+    n = len(bars or [])
+    if n == 0:
+        return None
+    try:
+        em = get_em_kline(code, count=max(300, n + 30))
+        mp = {b["date"]: b["turnover"] for b in em["bars"] if b.get("turnover") is not None}
+        vals = [mp.get(b["date"]) for b in bars]
+        cov = sum(1 for v in vals if v is not None) / float(n)
+        if cov >= 0.9:
+            out, last = [], 1.0
+            for v in vals:
+                if v is not None:
+                    last = v
+                out.append(last)
+            return {"turnover": out, "source": "eastmoney_history", "quality": 1.0, "coverage": round(cov, 2)}
+    except DataError:
+        pass
+    try:
+        q = quote or get_quote([code]).get(code, {})
+        nmc, px = q.get("nmc_yi"), q.get("price") or q.get("preclose")
+        if nmc and px:
+            shares = nmc * 1e8 / px
+            out = [min(90.0, (b["volume"] * 100.0) / shares * 100.0) for b in bars]
+            return {"turnover": out, "source": "estimated_float_shares", "quality": 0.75, "coverage": 1.0}
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def get_lhb(code: str, days: int = 240):
+    """东财龙虎榜个股记录（沪深/北交所）。无记录返回 []，接口失败抛 DataError。"""
+    if market_of(code) == "hk":
+        raise DataError("港股无沪深龙虎榜")
+    key = "lhb_v3_%s" % code
+    c = cache_get(key, 6 * 3600)
+    if c is not None:
+        return c
+    filt = urllib.parse.quote('(SECURITY_CODE="%s")' % code[2:], safe="")
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DAILYBILLBOARD_DETAILSNEW"
+           "&columns=ALL&pageNumber=1&pageSize=100&sortColumns=TRADE_DATE&sortTypes=-1&filter=" + filt)
+    d = _em_json(url, referer="https://data.eastmoney.com/")
+    rows = ((d.get("result") or {}).get("data")) or []
+    out = []
+    for r in rows:
+        def num(k):
+            try:
+                v = r.get(k)
+                return None if v in (None, "") else float(v)
+            except Exception:  # noqa: BLE001
+                return None
+        dt = str(r.get("TRADE_DATE") or "")[:10]
+        if not dt:
+            continue
+        buy, sell = num("BILLBOARD_BUY_AMT") or 0.0, num("BILLBOARD_SELL_AMT") or 0.0
+        out.append({"date": dt, "buy_yi": round(buy / 1e8, 3), "sell_yi": round(sell / 1e8, 3),
+                    "net_yi": round((buy - sell) / 1e8, 3),
+                    "deal_yi": round((num("BILLBOARD_DEAL_AMT") or 0.0) / 1e8, 3),
+                    "amount_yi": round((num("ACCUM_AMOUNT") or 0.0) / 1e8, 3),
+                    "explain": r.get("EXPLAIN") or r.get("EXPLANATION") or "",
+                    "change_pct": num("CHANGE_RATE"), "d1": num("D1_CLOSE_ADJCHRATE"),
+                    "d5": num("D5_CLOSE_ADJCHRATE"), "turnover": num("TURNOVERRATE")})
+    out.sort(key=lambda x: x["date"], reverse=True)
+    cache_put(key, out)
+    return out
+
+
+def get_lhb_seats(code: str, days: int = 240):
+    """东财龙虎榜买方席位（近若干条记录，含营业部名称/买入/3日上涨概率）。"""
+    if market_of(code) == "hk":
+        raise DataError("港股无龙虎榜席位")
+    key = "lhbseat_v2_%s" % code
+    c = cache_get(key, 6 * 3600)
+    if c is not None:
+        return c
+    filt = urllib.parse.quote('(SECURITY_CODE="%s")' % code[2:], safe="")
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_BILLBOARD_DAILYDETAILSBUY"
+           "&columns=ALL&pageNumber=1&pageSize=60&sortColumns=TRADE_DATE&sortTypes=-1&filter=" + filt)
+    d = _em_json(url, referer="https://data.eastmoney.com/")
+    rows = ((d.get("result") or {}).get("data")) or []
+    out = []
+    for r in rows:
+        def num(k):
+            try:
+                v = r.get(k)
+                return None if v in (None, "") else float(v)
+            except Exception:  # noqa: BLE001
+                return None
+        dt = str(r.get("TRADE_DATE") or "")[:10]
+        if not dt:
+            continue
+        out.append({"date": dt, "name": r.get("OPERATEDEPT_NAME") or "",
+                    "buy_yi": round((num("BUY") or 0.0) / 1e8, 3),
+                    "sell_yi": round((num("SELL") or 0.0) / 1e8, 3),
+                    "prob3": num("RISE_PROBABILITY_3DAY")})
+    cache_put(key, out)
+    return out
+
+
+def get_sentiment_raw(force: bool = False):
+    """东财涨停/炸板/跌停池快照（注意：接口 date 参数不稳定，只按最新交易日落盘/盘中快照使用）。"""
+    key = "sent_v1_latest"
+    if not force:
+        c = cache_get(key, 300)
+        if c is not None:
+            return c
+    base = ("https://push2ex.eastmoney.com/getTopic%sPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+            "&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=%s&date=%s")
+    today = _now().strftime("%Y%m%d")
+    out = {"fetched_at": _now().strftime("%Y-%m-%d %H:%M"), "date": today, "intraday": True}
+    specs = (("zt", "ZT", "fbt:asc"), ("zb", "ZB", "fbt:asc"), ("dt", "DT", "fund:asc"))
+    for key_name, pool_name, sort in specs:
+        try:
+            d = _em_json(base % (pool_name, sort, today))
+            data = d.get("data") or {}
+            pool = data.get("pool") or []
+            qdate = str(data.get("qdate") or today)
+            out["date"] = qdate
+            items = []
+            for x in pool:
+                it = {"code": str(x.get("c") or ""), "name": x.get("n") or "",
+                      "pct": round(float(x.get("zdp") or 0), 2),
+                      "amount_yi": round(float(x.get("amount") or 0) / 1e8, 2),
+                      "lbc": int(x.get("lbc") or 1), "zbc": int(x.get("zbc") or 0),
+                      "fund_yi": round(float(x.get("fund") or 0) / 1e8, 2),
+                      "hybk": x.get("hybk") or "",
+                      "fbt": str(x.get("fbt") or ""), "lbt": str(x.get("lbt") or "")}
+                items.append(it)
+            out[key_name] = {"tc": int(data.get("tc") or len(items)), "pool": items}
+        except DataError as e:
+            out[key_name] = {"tc": None, "pool": [], "error": str(e)[:80]}
+    out["intraday"] = _now().hour < 15
+    cache_put(key, out)
+    return out
+
+
+def get_lockups(code: str):
+    """东财限售解禁记录（按解禁日升序）。失败抛 DataError，无记录返回 []。"""
+    if market_of(code) == "hk":
+        raise DataError("港股无东财限售解禁数据")
+    key = "lift_v1_%s" % code
+    c = cache_get(key, 86400)
+    if c is not None:
+        return c
+    filt = urllib.parse.quote('(SECURITY_CODE="%s")' % code[2:], safe="")
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_LIFT_STOCK"
+           "&columns=ALL&pageNumber=1&pageSize=50&sortColumns=FREE_DATE&sortTypes=1&filter=" + filt)
+    d = _em_json(url, referer="https://data.eastmoney.com/")
+    rows = ((d.get("result") or {}).get("data")) or []
+    out = []
+    for r in rows:
+        dt = str(r.get("FREE_DATE") or "")[:10]
+        if not dt:
+            continue
+        def num(k):
+            try:
+                v = r.get(k)
+                return None if v in (None, "") else float(v)
+            except Exception:  # noqa: BLE001
+                return None
+        out.append({"date": dt, "shares_wan": num("ADD_LISTING_SHARES"),
+                    "market_cap_yi": round((num("LIFT_MARKET_CAP") or 0.0) / 1e8, 2) if num("LIFT_MARKET_CAP") else None,
+                    "ftype": r.get("FREE_SHARES_TYPE") or ""})
+    cache_put(key, out)
+    return out
+
+
 def latest_quote_or_none():
     return _now().strftime("%Y-%m-%d %H:%M")
 

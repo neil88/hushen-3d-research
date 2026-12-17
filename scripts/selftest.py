@@ -110,6 +110,11 @@ def test_chan_structure():
     check("主信号字段为字符串", isinstance(r["primary_signal"], str) and len(r["primary_signal"]) > 0)
     ch = r["chart"]
     check("图表数据不超过120根", len(ch["bars"]) <= 120 and len(ch["bars"]) == 120)
+    _bd0, _bd1 = ch["bars"][0]["date"], ch["bars"][-1]["date"]
+    check("图表笔均为窗内完整笔（无跨窗伪端点）",
+          all(s0["start_date"] >= _bd0 and s0["end_date"] <= _bd1 for s0 in ch["strokes"]))
+    check("图表中枢均为窗内完整中枢",
+          all(c0["start_date"] >= _bd0 and c0["end_date"] <= _bd1 for c0 in ch["centers"]))
     # 包含合并后不应存在相邻包含关系
     merged = chan.merge_bars(bars)
     inc = any((merged[i]["high"] >= merged[i + 1]["high"] and merged[i]["low"] <= merged[i + 1]["low"]) or
@@ -164,7 +169,7 @@ def _ctx(idx=None, ind=None, ldr=None, tgt=None, ind_meta=None):
 
 
 def test_assemble():
-    print("\n[6] 合议与门控")
+    print("\n[6] 合议与背景参考")
     neutral = _layer("neutral", "neutral", "neutral", 5, 5, 5, phase="accumulation_B", state="center_oscillation", sig="none")
     bull = _layer("bullish", "bullish", "bullish", 40, 40, 40)
     mixed = _layer("bullish", "bullish", "bearish", 35, 30, -35, phase="accumulation_C_spring")
@@ -176,10 +181,10 @@ def test_assemble():
     bull30["engines"]["chan_30m"] = {"bias": "bullish", "score": 30, "state": "center_breakout_hold",
                                      "primary_signal": "third_buy_candidate", "confidence": 70}
     r1b = assemble.evaluate(_ctx(idx=neutral, ind=neutral, ldr=neutral, tgt=bull30))
-    check("强共振+30分钟确认+门控通过 → 可跟踪", r1b["conclusion"]["label"] == "强共振·可跟踪", r1b["conclusion"]["label"])
+    check("强共振+30分钟确认 → 可跟踪", r1b["conclusion"]["label"] == "强共振·可跟踪", r1b["conclusion"]["label"])
 
     r2 = assemble.evaluate(_ctx(idx=bear_idx, ind=neutral, ldr=neutral, tgt=bull))
-    check("环境门未通过 → 门控降级", "门控降级" in r2["conclusion"]["label"], r2["conclusion"]["label"])
+    check("环境门未通过仅作参考，不改变评级", r2["gates"][0]["status"] == "fail" and r2["conclusion"]["label"] == "偏多共振·待触发确认", r2["conclusion"]["label"])
 
     r3 = assemble.evaluate(_ctx(idx=neutral, ind=bull, ldr=neutral, tgt=mixed))
     check("两多一空 → 分歧观察", r3["resonance"]["verdict"].startswith("分歧") and "观察" in r3["conclusion"]["label"],
@@ -191,7 +196,10 @@ def test_assemble():
     # 行业门：20日超额为负 → fail
     r5 = assemble.evaluate(_ctx(idx=neutral, ind=bull, ldr=neutral, tgt=bull,
                                 ind_meta={"name": "测试行业", "source": "sina49", "rs_20": -2.0, "rs_60": 1.0}))
-    check("行业门相对强度为负 → fail", r5["gates"][1]["status"] == "fail" and "门控降级" in r5["conclusion"]["label"], r5["conclusion"]["label"])
+    check("行业门相对强度为负 → fail 但仅作参考", r5["gates"][1]["status"] == "fail" and r5["conclusion"]["label"] == "偏多共振·待触发确认", r5["conclusion"]["label"])
+
+    r7 = assemble.evaluate(_ctx(idx=neutral, ind=bull, ldr=bear_idx, tgt=bull30))
+    check("龙头门 warn 仅作风向参考，不降档", r7["gates"][2]["status"] == "warn" and r7["conclusion"]["label"] == "强共振·可跟踪", r7["conclusion"]["label"])
 
     # 指数输入
     r6 = assemble.evaluate({"is_index": True, "layers": {"index": _layer("bullish", "bullish", "bullish", 40, 40, 40)}})
@@ -231,7 +239,12 @@ def test_weights():
     c = weights.compute("target", sc)
     check("动态权重合计100%", abs(sum(w["weight"] for w in c["weights"].values()) - 1.0) < 1e-3)
     check("综合分=Σ权重×评分", abs(c["score"] - sum(w["contrib"] for w in c["weights"].values())) < 0.1, str(c["score"]))
-    check("加权综合偏多（两多一空）", c["bias"] == "bullish", "%s/%s" % (c["score"], c["bias"]))
+    # 校准权重下资金行为维度基础权重 50%：-30 分的空头维度权重更高，两多一空仍可为中性（权重非等权）
+    check("权重非等权：空头维度权重更高→两多一空为中性", c["bias"] == "neutral", "%s/%s" % (c["score"], c["bias"]))
+    sc_bull = {**sc, "chan": {**sc["chan"], "score": 60}, "wyckoff": {**sc["wyckoff"], "score": 30},
+               "fundflow": {**sc["fundflow"], "score": -10}}
+    cb = weights.compute("target", sc_bull)
+    check("多头维度占优→加权综合偏多", cb["bias"] == "bullish", "%s/%s" % (cb["score"], cb["bias"]))
 
     # 置信度更高者权重更高
     lo = weights.compute("target", {**sc, "chan": {**sc["chan"], "confidence": 40}})
@@ -262,7 +275,7 @@ def test_weights():
     bt = weights.base_weights(20, "trend_up")
     check("条件基础权重合法且合计为1", abs(sum(bt.values()) - 1.0) < 1e-6 and all(0.20 <= v <= 0.50 for v in bt.values()), str(bt))
     cu = weights.compute("target", sc, regime="trend_up")
-    check("条件权重随市场状态变化", abs(cu["weights"]["fundflow"]["base"] - bt["fundflow"]) < 1e-9
+    check("条件权重随市场状态变化", abs(cu["weights"]["fundflow"]["base"] - bt["behavior"]) < 1e-9
           and cu.get("regime") == "trend_up")
 
 
@@ -419,6 +432,197 @@ def test_journal():
     tmp2.unlink()
 
 
+def test_v15_engines():
+    print("\n[12] v1.5 新引擎（道氏/波浪/支撑压力/筹码/游资/情绪/事件）")
+    import chips
+    import datasource as ds
+    import dow
+    import events
+    import hotmoney
+    import sentiment
+    import sr
+    import wave
+
+    # 分形枢轴：先涨后跌再涨的合成序列应产生交替 H/L
+    seq = ([10 + i * 0.1 for i in range(30)] + [13 - i * 0.1 for i in range(30)]
+           + [10 + i * 0.1 for i in range(30)] + [13 - i * 0.1 for i in range(30)]
+           + [10 + i * 0.1 for i in range(30)])
+    bars = make_bars(seq)
+    pts = ind.fractal_pivots(bars, k=4)
+    check("fractal_pivots 交替且有序", len(pts) >= 3 and all(pts[i]["kind"] != pts[i + 1]["kind"] for i in range(len(pts) - 1))
+          and all(pts[i]["i"] < pts[i + 1]["i"] for i in range(len(pts) - 1)), str([(p["kind"], p["i"]) for p in pts[:6]]))
+
+    # 道氏
+    bars_up = make_bars([10 * (1.004 ** i) + 0.15 * math.sin(i / 5.0) for i in range(170)])
+    d = dow.analyze(bars_up, "day")
+    check("道氏：mode=dow_proxy 且字段完整",
+          d["mode"] == "dow_proxy" and d["bias"] in ("bullish", "bearish", "neutral") and -100 <= d["score"] <= 100
+          and d.get("invalidation") is not None and d.get("chart") and "pivots" in d and "primary_week" in d,
+          str({k: d.get(k) for k in ("bias", "score", "trend")}))
+
+    # 波浪
+    w = wave.analyze(make_bars([10 + 0.9 * math.sin(i / 6.0) + i * 0.02 for i in range(170)]), "day")
+    check("波浪：mode=wave_proxy 且 ZigZag/斐波那契完整",
+          w["mode"] == "wave_proxy" and 3.0 <= w["zigzag_pct"] <= 8.0 and isinstance(w.get("fib"), dict)
+          and "points" in (w.get("chart") or {}) and w["bias"] in ("bullish", "bearish", "neutral"),
+          str({k: w.get(k) for k in ("bias", "score", "zigzag_pct")}))
+
+    # 支撑压力
+    s = sr.analyze(bars_up, "day")
+    check("支撑压力：层级/空间/赔率字段完整",
+          s["mode"] == "sr_proxy" and isinstance(s.get("supports"), list) and isinstance(s.get("resistances"), list)
+          and s.get("nearest_support") is not None and s.get("range_position") is not None
+          and -100 <= s["score"] <= 100 and s.get("chart") is not None,
+          str({k: s.get(k) for k in ("bias", "score", "rr")}))
+    check("支撑压力：最近支撑低于现价、最近压力高于现价",
+          s["nearest_support"]["price"] < bars_up[-1]["close"] < s["nearest_resistance"]["price"],
+          str((s["nearest_support"]["price"], bars_up[-1]["close"], s["nearest_resistance"]["price"])))
+
+    # 筹码
+    turnover = [2.5] * len(bars_up)
+    c = chips.analyze(bars_up, turnover, "eastmoney_history", "day")
+    check("筹码：分布/获利盘/成本/峰值完整",
+          c["mode"] == "chips_proxy" and 0.0 <= c["profit_ratio"] <= 1.0 and c["avg_cost"] > 0
+          and len(c["chart"]["hist"]) == 50 and c["turnover_source"] == "eastmoney_history"
+          and "peak_price" in c and -100 <= c["score"] <= 100,
+          str({k: c.get(k) for k in ("profit_ratio", "avg_cost", "score")}))
+    ser = chips.series(bars_up, turnover)
+    check("筹码 series 与 bars 等长且逐日有值", len(ser) == len(bars_up) and ser[0] is not None and ser[-1] is not None)
+    c_none = chips.analyze(bars_up, None, "", "day")
+    check("筹码：缺换手率时输出不可得而不是报错", c_none["score"] is None and c_none["mode"] == "insufficient_data")
+
+    # 游资
+    h_bars = make_bars([10 + 0.05 * i for i in range(120)])
+    as_of = h_bars[-1]["date"]
+    rec = {"date": as_of, "buy_yi": 2.0, "sell_yi": 0.5, "net_yi": 1.5, "deal_yi": 10.0,
+           "amount_yi": 40.0, "explain": "机构专用买入", "change_pct": 9.9, "d1": None, "d5": None, "turnover": 5.0}
+    seats = [{"date": as_of, "name": "机构专用", "buy_yi": 1.5, "sell_yi": 0.0, "prob3": 60.0},
+             {"date": as_of, "name": "中信证券股份有限公司上海溧阳路证券营业部", "buy_yi": 0.5, "sell_yi": 0.1, "prob3": 55.0}]
+    h = hotmoney.analyze("sz300115", [rec], h_bars, seats=seats)
+    check("游资：机构+知名游资净买→偏多",
+          h["mode"] == "hotmoney_proxy" and h["score"] >= 20 and h["bias"] == "bullish"
+          and h["inst"] is True and len(h["famous_seats"]) >= 1 and h["lhb_count_60"] == 1
+          and abs(h["net_ratio_pct"] - 3.8) < 0.1 and h.get("net_ratio_base") == "当日总成交额",
+          str({k: h.get(k) for k in ("score", "bias", "inst", "seat_kinds")}))
+    h0 = hotmoney.analyze("sz300115", [], h_bars)
+    check("游资：近60日未上榜按中性低置信", h0["score"] == 0 and h0["bias"] == "neutral" and h0["confidence"] == 38)
+    check("游资：席位分类", hotmoney._classify_seat("机构专用") == "机构"
+          and hotmoney._classify_seat("深股通专用") == "北向"
+          and hotmoney._classify_seat("东方财富证券拉萨团结路") == "拉萨（散户/量化）"
+          and hotmoney._classify_seat("中信证券上海溧阳路") == "知名游资")
+
+    # 情绪
+    raw = {"date": "2026-12-17", "intraday": False,
+           "zt": {"tc": 80, "pool": [{"code": "300115", "lbc": 5, "hybk": "电子", "amount_yi": 12.0},
+                                      {"code": "000001", "lbc": 2, "hybk": "银行", "amount_yi": 5.0}]},
+           "zb": {"tc": 10, "pool": []}, "dt": {"tc": 3, "pool": []}}
+    st = sentiment.analyze(raw, "sz300115")
+    check("情绪：阶段判定与标的池状态",
+          st["available"] and st["stage"] == "发酵" and st["zt"] == 80 and st["max_lianban"] == 5
+          and abs(st["zb_rate"] - 11.1) < 0.2 and (st.get("target") or {}).get("status") == "涨停",
+          str({k: st.get(k) for k in ("stage", "zt", "zb_rate", "max_lianban")}))
+    st2 = sentiment.analyze({"date": "2026-12-17", "intraday": True,
+                             "zt": {"tc": 25, "pool": [{"code": "000002", "lbc": 2, "hybk": "地产"}]},
+                             "zb": {"tc": 20, "pool": []}, "dt": {"tc": 5, "pool": []}}, None)
+    check("情绪：低位+高炸板率→退潮", st2["available"] and st2["stage"] == "退潮", st2.get("stage"))
+
+    # 事件（解禁）：用桩替换网络调用
+    old = ds.get_lockups
+    ds.get_lockups = lambda code: [{"date": "2026-12-25", "shares_wan": 1000.0, "ftype": "首发原股东限售股份"},
+                                   {"date": "2027-06-01", "shares_wan": 500.0, "ftype": "其他"}]
+    try:
+        ev = events.lockup_events("sh600519", quote={"nmc_yi": 100.0, "price": 50.0}, as_of="2026-12-17")
+    finally:
+        ds.get_lockups = old
+    up = (ev.get("upcoming") or [])
+    check("解禁事件：窗口过滤与占流通股比例",
+          ev.get("available") and len(up) == 1 and up[0]["date"] == "2026-12-25" and abs(up[0]["ratio_pct"] - 5.0) < 0.01,
+          str(ev))
+
+
+def test_v15_weights_and_verdicts():
+    print("\n[13] v1.5 三维两层权重 / 结论 / 风险计划 / 校准推导")
+    check("三维引擎表完整（8 个计分引擎）",
+          len(weights.ENGINES) == 8 and sum(len(v) for _, v in weights.DIMENSIONS) == 8
+          and set(weights.ENGINE_PRIOR) == set(weights.DIM_KEYS))
+    sc8 = {"chan": {"score": 30, "confidence": 70, "bias": "bullish"},
+           "dow": {"score": 20, "confidence": 65, "bias": "bullish"},
+           "wave": {"score": 0, "confidence": 50, "bias": "neutral"},
+           "wyckoff": {"score": 15, "confidence": 60, "bias": "neutral"},
+           "sr": {"score": -10, "confidence": 60, "bias": "neutral"},
+           "chips": {"score": 10, "confidence": 60, "bias": "neutral", "turnover_source": "eastmoney_history"},
+           "fundflow": {"score": 25, "confidence": 60, "bias": "bullish", "mode": "sina_fundflow"},
+           "hotmoney": {"score": 30, "confidence": 55, "bias": "bullish", "seats": [{"name": "x"}]}}
+    c8 = weights.compute("target", sc8)
+    check("8 引擎全部进入权重且合计100%",
+          set(c8["weights"]) == set(weights.ENGINES)
+          and abs(sum(v["weight"] for v in c8["weights"].values()) - 1.0) < 1e-3
+          and abs(sum(v["weight"] for v in c8["dimensions"].values()) - 1.0) < 1e-6)
+    check("综合分=Σ维度贡献", abs(c8["score"] - sum(v["contrib"] for v in c8["dimensions"].values())) < 0.15,
+          str((c8["score"], sum(v["contrib"] for v in c8["dimensions"].values()))))
+    check("三维计数：n_bull/n_bear/n_neutral", c8["n_avail"] == 3 and c8["n_bull"] + c8["n_bear"] + c8["n_neutral"] == 3)
+    check("维度基础权重限幅[0.20,0.50]", all(0.20 <= v <= 0.50 for v in weights.base_weights().values()),
+          str(weights.base_weights()))
+    for dim, engs in weights.DIMENSIONS:
+        ew = weights.engine_weights(dim)
+        check("引擎静态权重合法[%s]" % dim,
+              abs(sum(ew.values()) - 1.0) < 1e-6 and set(ew) == set(engs)
+              and all(0.10 - 1e-9 <= v <= 0.70 + 1e-9 for v in ew.values()), str(ew))
+    # 筹码质量：真实换手 > 估算
+    q_real = weights.compute("target", sc8)["weights"]["chips"]["weight"]
+    q_est = weights.compute("target", {**sc8, "chips": {**sc8["chips"], "turnover_source": "estimated_float_shares"}})["weights"]["chips"]["weight"]
+    check("筹码：估算换手率权重更低（quality 0.75）", q_est < q_real)
+
+    cal = weights.load_calibration()
+    check("校准 v1.5 含引擎权重/维度权重/两层指标",
+          cal.get("version") == "1.5"
+          and set((cal.get("engine_weights") or {}).keys()) == set(weights.DIM_KEYS)
+          and set(cal.get("dim_base_weights") or {}) == set(weights.DIM_KEYS)
+          and set(((cal.get("engine_metrics") or {}).get("20") or {}).keys()) == set(weights.ENGINES)
+          and set(((cal.get("dim_metrics") or {}).get("20") or {}).keys()) == set(weights.DIM_KEYS))
+    oos = cal.get("oos") or {}
+    check("样本外检验已写入", bool(oos) and (oos.get("composite_test") or {}).get("ic_pooled") is not None,
+          str((oos.get("composite_test") or {}).get("ic_pooled")))
+    check("校准含 bootstrap CI 与可执行口径",
+          all(k in ((cal.get("engine_metrics") or {}).get("20") or {}).get("chan", {})
+              for k in ("ic_cs_bootstrap", "hit_rate_wilson95", "exec_ic_pooled", "regime_breakdown")))
+
+    # 引擎权重推导与有效 IC 规则
+    fm = {e: {"ic_pooled": 0.05, "ic_cross_section": 0.04} for e in weights.ENGINES}
+    ew, det, lam = calibrate.derive_engine_weights(fm, 41)
+    check("引擎权重推导：全正IC→限幅归一",
+          all(abs(sum(v.values()) - 1.0) < 1e-6 and all(0.10 - 1e-9 <= x <= 0.70 + 1e-9 for x in v.values())
+              for v in ew.values()), str(ew))
+    check("有效 IC：方向矛盾/低于阈值记 0",
+          calibrate.effective_ic({"ic_pooled": 0.04, "ic_cross_section": -0.01}) == 0.0
+          and calibrate.effective_ic({"ic_pooled": 0.005, "ic_cross_section": 0.02}) == 0.0
+          and calibrate.effective_ic({"ic_pooled": 0.03, "ic_cross_section": 0.02}) == 0.02)
+    dsamp = calibrate.build_dim_samples(
+        [{"date": "2025-01-02", "code": "x", "fwd": {"20": 1.0}, "fwd_exec": {},
+          "scores": {"chan": 20, "dow": 10, "wave": 0, "wyckoff": None, "sr": None, "chips": None,
+                     "fundflow": 30, "hotmoney": None}}], ew)
+    check("维度分合成：缺失引擎重归一", dsamp and dsamp[0]["scores"]["structure"] is not None
+          and dsamp[0]["scores"]["behavior"] == 30 and dsamp[0]["scores"]["pricevol"] is None, str(dsamp[0]["scores"]))
+
+    # 分项结论：9/8 引擎全覆盖；缺失给数据缺失
+    vds = verdicts.for_layer({"engines": {}}, "target")
+    check("分项结论覆盖 8 引擎且缺失输出数据缺失",
+          set(vds) == set(weights.ENGINES) and all(not vds[e]["available"] and "数据缺失" in vds[e]["text"] for e in weights.ENGINES))
+    check("新引擎中文名映射", all(e in verdicts._ENGINE_CN for e in weights.ENGINES))
+
+    # 风险计划
+    bars_p = make_bars([10 + 0.05 * i for i in range(120)])
+    price = bars_p[-1]["close"]
+    pl = risk.plan(bars_p, {"chan": {"invalidation": {"price": price * 0.95, "basis": "测试失效"}},
+                            "sr": {"nearest_support": {"price": price * 0.93},
+                                   "nearest_resistance": {"price": price * 1.10}}}, price)
+    check("风险计划：ATR/最近失效位/赔率/仓位算例",
+          pl is not None and pl["atr14"] and abs(pl["stop"]["price"] - price * 0.95) < 0.02
+          and pl["stop"]["engine"] == "chan" and abs(pl["rr"] - 2.0) < 0.15
+          and pl["risk1_pos_pct"] is not None and abs(pl["risk1_pos_pct"] - 20.0) < 0.3,
+          str(pl))
+
+
 def test_live(codes):
     print("\n[9] 联网端到端（写入 out/）")
     import run_research
@@ -429,13 +633,19 @@ def test_live(codes):
             hp = Path(r["html"])
             html = hp.read_text(encoding="utf-8") if hp.exists() else ""
             check("live %s 报告生成" % c, len(md) > 4000 and "## 结论速览" in md and "免责声明" in md, r["md"])
-            check("live %s 含分项结论与权重" % c,
-                  "三理论分项结论" in md and "综合结论与权重计算" in md and "加权综合分" in md)
+            check("live %s 含九引擎分项结论与维度权重" % c,
+                  "九引擎分项结论（三维）" in md and "综合结论与权重计算" in md and "加权综合分" in md
+                  and "三维共振" in md and "情绪周期" in md)
             check("live %s HTML 生成" % c, len(html) > 10000 and "<svg" in html and "<!DOCTYPE html>" in html
-                  and "三理论分项结论" in html and "动态权重与加权贡献" in html)
-            check("live %s 分项结论三段可用" % c,
-                  all(r["res"]["verdicts"][("index" if r["ctx"].get("is_index") else "target")][t]["available"]
-                      for t in ("chan", "wyckoff", "fundflow")))
+                  and "九引擎分项结论（三维）" in html and "综合结论与权重计算" in html
+                  and "共振矩阵（三维九引擎 × 四级）" in html and "筹码分布" in html)
+            vds = r["res"]["verdicts"][("index" if r["ctx"].get("is_index") else "target")]
+            core = ("chan", "dow", "wave", "wyckoff", "sr", "fundflow")
+            check("live %s 六个核心引擎分项结论可用" % c, all(vds[t]["available"] for t in core))
+            c0 = r["ctx"]["code"]
+            if (c0.startswith("sh6") or c0.startswith("sz0") or c0.startswith("sz3") or c0.startswith("bj")) and not r["ctx"].get("is_index"):
+                check("live %s 筹码/游资分项结论可用" % c,
+                      vds["chips"]["available"] and vds["hotmoney"]["available"])
         except Exception as e:  # noqa: BLE001
             check("live %s" % c, False, repr(e))
 
@@ -456,6 +666,8 @@ def main():
     test_journal()
     test_risk()
     test_calibration_helpers()
+    test_v15_engines()
+    test_v15_weights_and_verdicts()
     if args.live:
         test_live(args.live)
     print("\n结果：%d 通过，%d 失败" % (len(PASS), len(FAIL)))

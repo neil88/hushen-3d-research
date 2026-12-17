@@ -6,7 +6,8 @@ import html as _html
 
 BIAS_CN = {"bullish": "偏多", "bearish": "偏空", "neutral": "中性", "na": "缺失"}
 BIAS_COLOR = {"bullish": "up", "bearish": "down", "neutral": "flat", "na": "na"}
-THEORY_CN = {"chan": "缠论结构", "wyckoff": "威科夫量价", "fundflow": "资金流"}
+THEORY_CN = {"chan": "缠论结构", "dow": "道氏趋势", "wave": "波浪结构", "wyckoff": "威科夫量价",
+              "sr": "支撑压力", "chips": "筹码分布", "fundflow": "资金流", "hotmoney": "游资龙虎榜"}
 LAYER_CN = {"index": "① 指数", "industry": "② 行业", "leader": "③ 龙头", "target": "④ 标的"}
 LAYER_FULL = {"index": "指数层", "industry": "行业层", "leader": "龙头层", "target": "标的层"}
 
